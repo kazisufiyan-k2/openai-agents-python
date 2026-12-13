@@ -54,7 +54,7 @@ from agents.agent_tool_state import (
 from agents.run_context import _ApprovalRecord
 from agents.run_state import CURRENT_SCHEMA_VERSION
 from agents.stream_events import AgentUpdatedStreamEvent, RawResponsesStreamEvent
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
 from agents.tool_context import ToolContext
 from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.model_compat import create_mcp_error
@@ -4439,3 +4439,110 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
     assert executed[1][2] is first_done.context_wrapper.usage
     inner_model.assert_complete()
     outer_model.assert_complete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_agent_as_tool_resume_does_not_rebuild_input(streamed: bool) -> None:
+    """Resuming an approved nested run should reuse the saved input, not call the builder."""
+
+    class ReportParams(BaseModel):
+        key: str
+
+    events: list[str] = []
+    reports = {"A": "Original report"}
+
+    async def build_input(options: StructuredToolInputBuilderOptions) -> str:
+        events.append("build")
+        return reports[options["params"]["key"]]
+
+    @function_tool(needs_approval=True)
+    async def finalize() -> str:
+        events.append("finalize")
+        return "ok"
+
+    child = Agent(
+        name="Reviewer",
+        tools=[finalize],
+        model=ScriptedModel(
+            [
+                [function_call("finalize", {}, call_id="inner")],
+                [assistant_message("reviewed")],
+            ]
+        ),
+    )
+
+    async def on_stream(payload: Any) -> None:
+        return None
+
+    review_tool = child.as_tool(
+        tool_name="review",
+        tool_description="Review a report",
+        parameters=ReportParams,
+        input_builder=build_input,
+        on_stream=on_stream if streamed else None,
+    )
+    parent = Agent(
+        name="Parent",
+        tools=[review_tool],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[function_call("review", {"key": "A"}, call_id="outer")]]),
+    )
+
+    first = await Runner.run(parent, "Review A")
+    assert events == ["build"]
+    assert [i.raw_item.call_id for i in first.interruptions] == ["inner"]  # type: ignore[union-attr]
+
+    # The source the builder reads is gone by the time the approval arrives.
+    reports.clear()
+
+    state = await RunState.from_string(parent, first.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(parent, state)
+
+    assert events == ["build", "finalize"]
+    assert result.final_output == "reviewed"
+    assert result.interruptions == []
+
+
+@pytest.mark.asyncio
+async def test_agent_as_tool_input_builder_still_runs_for_fresh_calls() -> None:
+    """Each new tool call should still build its own nested input."""
+
+    class ReportParams(BaseModel):
+        key: str
+
+    built: list[str] = []
+
+    async def build_input(options: StructuredToolInputBuilderOptions) -> str:
+        built.append(options["params"]["key"])
+        return f"report {options['params']['key']}"
+
+    child = Agent(
+        name="Reviewer",
+        model=ScriptedModel([[assistant_message("one")], [assistant_message("two")]]),
+    )
+    review_tool = child.as_tool(
+        tool_name="review",
+        tool_description="Review a report",
+        parameters=ReportParams,
+        input_builder=build_input,
+    )
+    parent = Agent(
+        name="Parent",
+        tools=[review_tool],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel(
+            [
+                [function_call("review", {"key": "A"}, call_id="outer_a")],
+                [function_call("review", {"key": "B"}, call_id="outer_b")],
+            ]
+        ),
+    )
+
+    first = await Runner.run(parent, "Review A")
+    second = await Runner.run(parent, "Review B")
+
+    assert built == ["A", "B"]
+    assert first.final_output == "one"
+    assert second.final_output == "two"

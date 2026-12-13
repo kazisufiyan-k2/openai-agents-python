@@ -67,6 +67,7 @@ from .util._types import MaybeAwaitable
 if TYPE_CHECKING:
     from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
+    from .items import TResponseInputItem
     from .lifecycle import AgentHooks, RunHooks
     from .mcp import MCPServer
     from .memory.session import Session
@@ -811,14 +812,6 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError(base_message)
 
             params_data = _normalize_tool_input(parsed_params, tool_name)
-            resolved_input = await resolve_agent_tool_input(
-                params=params_data,
-                schema_info=schema_info if should_capture_tool_input else None,
-                input_builder=input_builder,
-            )
-            if not isinstance(resolved_input, str) and not isinstance(resolved_input, list):
-                raise ModelBehaviorError("Agent tool called with invalid input")
-
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
@@ -994,11 +987,26 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
+                nested_input: str | list[TResponseInputItem] | RunState
+                if resume_state is not None:
+                    # The saved nested state already holds the original input, so the
+                    # input builder must not run again on resume.
+                    nested_input = resume_state
+                else:
+                    resolved_input = await resolve_agent_tool_input(
+                        params=params_data,
+                        schema_info=schema_info if should_capture_tool_input else None,
+                        input_builder=input_builder,
+                    )
+                    if not isinstance(resolved_input, str) and not isinstance(resolved_input, list):
+                        raise ModelBehaviorError("Agent tool called with invalid input")
+                    nested_input = resolved_input
+
                 if on_stream is not None:
                     stream_handler = on_stream
                     run_result_streaming = Runner.run_streamed(
                         starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
+                        input=nested_input,
                         # On resume, pass the parent application context so
                         # resolve_resumed_context can update the nested restored
                         # wrapper's .context without dropping nested approvals.
@@ -1111,7 +1119,7 @@ class Agent(AgentBase, Generic[TContext]):
                 else:
                     run_result = await Runner.run(
                         starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
+                        input=nested_input,
                         # On resume, pass the parent application context so
                         # resolve_resumed_context can update the nested restored
                         # wrapper's .context without dropping nested approvals.
