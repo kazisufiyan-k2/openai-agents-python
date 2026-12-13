@@ -220,6 +220,8 @@ async def run_input_guardrails_with_queue(
             if completes_initial_input:
                 streamed_result._initial_input_guardrails_pending = False
     except BaseException as error:
+        if isinstance(error, Exception):
+            streamed_result._record_failure_stage(error, "input_guardrail")
         for t in guardrail_tasks:
             if not t.done():
                 t.cancel()

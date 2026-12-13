@@ -75,7 +75,7 @@ from ..models._response_terminal import (
 )
 from ..models._run_context import model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
-from ..result import RunResultStreaming
+from ..result import RunFailureStage, RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
@@ -544,6 +544,7 @@ async def _run_output_guardrails_for_stream(
         # results a tripwire does.
         if not isinstance(exc, OutputGuardrailTripwireTriggered):
             log_model_action_error(logger, "Unexpected error in output guardrails", exc)
+        streamed_result._record_failure_stage(exc, "output_guardrail")
         streamed_result.output_guardrail_results = (
             streamed_result.output_guardrail_results + completed_results
         )
@@ -2437,6 +2438,18 @@ async def start_streaming(
 
 
 @asynccontextmanager
+async def _record_failure_stage_on_error(
+    streamed_result: RunResultStreaming, stage: RunFailureStage
+) -> AsyncIterator[None]:
+    """Attribute an exception raised inside the block to the given run stage."""
+    try:
+        yield
+    except Exception as error:
+        streamed_result._record_failure_stage(error, stage)
+        raise
+
+
+@asynccontextmanager
 async def _record_stream_usage_on_error(
     run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage]
 ) -> AsyncIterator[None]:
@@ -2822,6 +2835,7 @@ async def run_single_turn_streamed(
     # Raising out of this loop leaves the model stream suspended at its yield, so close it
     # explicitly instead of waiting for garbage collection to finalize the generator chain.
     async with (
+        _record_failure_stage_on_error(streamed_result, "model"),
         aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
         _record_stream_usage_on_error(
             context_wrapper.usage, stream_failed_retry_attempts, reported_usage

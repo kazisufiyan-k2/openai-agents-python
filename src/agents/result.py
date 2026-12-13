@@ -18,6 +18,7 @@ from .exceptions import (
     AgentsException,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    OutputGuardrailTripwireTriggered,
     RunErrorDetails,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
@@ -254,6 +255,9 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
 
 
 ToInputListMode = Literal["preserve_all", "normalized"]
+
+RunFailureStage = Literal["model", "input_guardrail", "output_guardrail"]
+"""The stage of a streamed run that raised the exception reported by `failure_stage`."""
 
 
 def _preserve_all_session_items(
@@ -725,6 +729,10 @@ class RunResultStreaming(RunResultBase):
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
+    _failure_stages: dict[int, tuple[BaseException, RunFailureStage]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """The stage that raised each exception, keyed by identity."""
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
@@ -925,6 +933,39 @@ class RunResultStreaming(RunResultBase):
         task = self._start_model_provider_cleanup()
         if task is not None:
             await asyncio.shield(task)
+
+    @property
+    def failure_stage(self) -> RunFailureStage | None:
+        """The stage that raised the exception ``stream_events()`` propagated, if known.
+
+        This lets callers tell apart failures that share an exception type, such as a
+        ``TimeoutError`` raised by a model call, an input guardrail or an output guardrail:
+
+        .. code-block:: python
+
+            result = Runner.run_streamed(agent, "hello")
+            try:
+                async for event in result.stream_events():
+                    pass
+            except TimeoutError:
+                print(result.failure_stage)  # "model", "input_guardrail" or "output_guardrail"
+
+        Returns ``None`` when the run did not fail, when the failure did not come from one of
+        these stages (for example exceeding the maximum number of turns), and for guardrail
+        tripwires, which are already identified by ``InputGuardrailTripwireTriggered`` and
+        ``OutputGuardrailTripwireTriggered``.
+        """
+        stored_exception = self._stored_exception
+        if stored_exception is None:
+            return None
+        attributed = self._failure_stages.get(id(stored_exception))
+        return attributed[1] if attributed is not None else None
+
+    def _record_failure_stage(self, error: BaseException, stage: RunFailureStage) -> None:
+        """Remember which stage raised ``error``, leaving guardrail tripwires unattributed."""
+        if isinstance(error, (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered)):
+            return
+        self._failure_stages.setdefault(id(error), (error, stage))
 
     @property
     def run_loop_exception(self) -> BaseException | None:
